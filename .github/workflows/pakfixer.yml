@@ -1,0 +1,144 @@
+name: PakFixer checks
+
+on:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pakfixer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request branch
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: "true"
+
+      - name: Install pakfixer
+        run: cargo install pakfixer --git https://github.com/AOSC-Dev/pfu --branch main
+
+      - name: Collect packages modified by the pull request
+        id: changed-packages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            git diff --name-only -z "$BASE_SHA...$HEAD_SHA" | \
+              tr '\0' '\n' | grep '/' | \
+              grep -vE '^(\.github|groups|topics)/' | cut -d/ -f1-2
+            # Removed packages (no `spec` left on the branch), listed only.
+            git diff --name-only --diff-filter=D -z "$BASE_SHA...$HEAD_SHA" | \
+              tr '\0' '\n' | grep '/' | \
+              grep -vE '^(\.github|groups|topics)/' | cut -d/ -f1-2
+          } | sort -u > /tmp/changed-paths.txt
+
+          : > /tmp/changed-packages.txt
+          : > /tmp/removed-packages.txt
+          while IFS= read -r dir; do
+            [ -n "$dir" ] || continue
+            if [ -f "$dir/spec" ]; then
+              printf '%s\n' "${dir##*/}" >> /tmp/changed-packages.txt
+            else
+              printf '%s\n' "${dir##*/}" >> /tmp/removed-packages.txt
+            fi
+          done < /tmp/changed-paths.txt
+
+          sort -u /tmp/changed-packages.txt -o /tmp/changed-packages.txt
+
+          {
+            echo 'packages<<PAKFIXER_EOF'
+            cat /tmp/changed-packages.txt
+            echo 'PAKFIXER_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Modified packages:"
+          cat /tmp/changed-packages.txt
+          echo "Removed packages (skipped):"
+          cat /tmp/removed-packages.txt
+
+      - name: Run pakfixer checks on modified packages
+        env:
+          # Run every linter without modifying files.
+          PAKFIXER_ARGS: -W full --dry
+        run: |
+          # shellcheck disable=SC2086
+          xargs -r -a /tmp/changed-packages.txt \
+            pakfixer -C "$GITHUB_WORKSPACE" $PAKFIXER_ARGS \
+            > /tmp/pakfixer-output.txt 2>&1
+          # Save the status so the summary step runs even if pakfixer fails.
+          echo "$?" > /tmp/pakfixer-status.txt
+          cat /tmp/pakfixer-output.txt
+
+      - name: Summarize results and comment on the PR
+        if: ${{ !cancelled() }}
+        env:
+          PACKAGES: ${{ steps.changed-packages.outputs.packages }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          out=/tmp/pakfixer-output.txt
+          status=$(cat /tmp/pakfixer-status.txt 2>/dev/null || echo 1)
+          errors=$(grep -c '^error: ' "$out" 2>/dev/null || true)
+          warns=$(grep -c '^warn: ' "$out" 2>/dev/null || true)
+          errors=${errors:-0}
+          warns=${warns:-0}
+
+          # Existing review comments and reviews, for dedup.
+          existing_json=/tmp/pakfixer-existing.json
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments?per_page=100" \
+            > "$existing_json" 2>/dev/null || echo '[]' > "$existing_json"
+
+          existing_reviews_json=/tmp/pakfixer-existing-reviews.json
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews?per_page=100" \
+            > "$existing_reviews_json" 2>/dev/null || echo '[]' > "$existing_reviews_json"
+
+          export PAKFIXER_OUT="$out"
+          export EXISTING_COMMENTS="$existing_json"
+          export EXISTING_REVIEWS="$existing_reviews_json"
+          export REVIEW_JSON=/tmp/pakfixer-review.json
+          export STATUS="$status"
+
+          # Build the job summary and review payload.
+          python3 "$GITHUB_WORKSPACE/.github/workflows/pakfixer-summary.py"
+
+          # Post if there are new inline comments or a new body.
+          review_json=/tmp/pakfixer-review.json
+          has_review=$(python3 -c "import json; p=json.load(open('$review_json')); print(1 if p.get('comments') or p.get('body') else 0)" 2>/dev/null || echo 0)
+          if [ "$has_review" -eq 1 ]; then
+            gh api --method POST \
+              "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+              --input "$review_json" \
+              > /tmp/pakfixer-review-resp.json || {
+                echo "::warning::failed to post the pakfixer review comment"
+              }
+          fi
+
+          # pakfixer exits 0 even with lint findings; count errors from its
+          # output and fail only on errors or on pakfixer itself failing.
+          if [ "$status" -ne 0 ] || [ "$errors" -gt 0 ]; then
+            echo "::error::pakfixer reported errors on the packages modified by this pull request"
+            exit 1
+          fi
+          if [ "$warns" -gt 0 ]; then
+            echo "pakfixer reported $warns warning(s) on the packages modified by this pull request"
+          fi
