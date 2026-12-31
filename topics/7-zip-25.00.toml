@@ -10,3 +10,5 @@ zh_CN = "修复一处堆缓冲区溢出漏洞，漏洞编号 CVE-2025-53816（�
 
 [packages]
 "7-zip" = "25.00"
+
+# should not trigger workflow
