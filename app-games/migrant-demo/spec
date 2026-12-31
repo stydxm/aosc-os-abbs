@@ -7,3 +7,4 @@ VER=0
 SRCS="http://migrant.kid-game.cn/2249001.tar.gz"
 CHKSUMS="sha256::4881baa849c6298bb9750eb055565856ba62620b260bd45fd84b6bf07a3386eb"
 # NOTE: Version tracking not applicable.
+# trigger workflow
